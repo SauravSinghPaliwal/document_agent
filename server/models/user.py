@@ -15,7 +15,10 @@ class User(SQLModel, table=True):
     name: str = Field(nullable=False)
     designation: Optional[str] = Field(default=None)
     keywords: List[str] = Field(sa_column=Column(ARRAY(String)))
+    # bids: List[str] = Field(sa_column=Column(ARRAY(String)))
     password: str = Field(nullable=False)
+    role: str = Field(default="user", nullable=False)
+    is_deleted: bool = Field(default=False, nullable=False)
 
     class Config:
         arbitrary_types_allowed = True

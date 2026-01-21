@@ -705,7 +705,7 @@ import requests
 from bs4 import BeautifulSoup
 import json
 import re
-async def get_direct_bids(page=1):
+async def get_direct_bids(page=1,keywords=[]):
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -721,7 +721,7 @@ async def get_direct_bids(page=1):
     })
 
     # Step 1: Get initial page to set cookies
-    print("Step 1: Getting initial page...")
+    print(f"Step 1: Getting initial page...{" ".join(keywords)}")
     response = session.get("https://bidplus.gem.gov.in/bids", timeout=10)
 
     # Step 2: Try multiple methods to extract CSRF token
@@ -779,12 +779,11 @@ async def get_direct_bids(page=1):
 
     # Step 3: Make the POST request
     url = "https://bidplus.gem.gov.in/all-bids-data"
-
     payload_data = {
         "payload": json.dumps({
             "page": page,
             "param": {
-                "searchBid": "",
+                "searchBid": " ".join(keywords),
                 "searchType": "fullText"
             },
             "filter": {

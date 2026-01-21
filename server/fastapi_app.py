@@ -3,8 +3,13 @@ import os, re, hashlib
 from turtle import title
 from typing import List, Optional, Dict, Tuple
 from urllib import response
-from datetime import datetime
+from datetime import datetime,timedelta
+from passlib.context import CryptContext
+from .middleware import get_current_user, require_admin, log_request
 
+
+# Initialize password hashing
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 from fastapi import FastAPI, UploadFile, File, Form, Query,Depends
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,7 +28,7 @@ import yaml
 import pandas as pd
 import tempfile
 import time
-
+from sqlalchemy import select
 from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings, ChatNVIDIA
 import requests 
 from server.bid_scrapper import capture_bids,get_direct_bids
@@ -31,12 +36,15 @@ import asyncio
 from .database import init_db, get_session
 from .models.user import User
 from passlib.context import CryptContext
+from fastapi import HTTPException, status, Body,Response
+from jose import JWTError, jwt
+origins = ["*"]
 
 # del os.environ['NVIDIA_API_KEY']
 load_dotenv(override=True)
 app = FastAPI(title="Document Agent API")
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"],
+    CORSMiddleware, allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"], allow_headers=["*"],
 )
@@ -359,7 +367,124 @@ def search_adaptive(collection: str, qvec: List[float], limit: int, scope_filter
             query_filter=scope_filter
         ), "named"
 
+
+# COOKIE FUNCTION
+SECRET_KEY = os.getenv("SECRET_KEY","TARGUS_SUPER_SECRET")  # Change this to a strong secret key
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
+def create_access_token(data: dict, expires_delta: timedelta = None):
+    to_encode = data.copy()
+    if expires_delta:
+        expire = datetime.utcnow() + expires_delta
+    else:
+        expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
 # ---------- Routes ----------
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+@app.post("/login")
+async def login_user(
+    response: Response,
+    login_data: LoginRequest = Body(...),
+    session: AsyncSession = Depends(get_session),
+):
+    print(f"Attempting login for email: {login_data.email}", flush=True)
+    
+    # 1. Fetch user by email - use scalars() to get User objects directly
+    statement = select(User).where(User.email == login_data.email)
+    result = await session.exec(statement)
+    
+    # Use scalars() to get User objects instead of Rows
+    user = result.scalars().first()
+    response.set_cookie(
+        key="access_token_debug",
+        value="debug_token_123",
+        httponly=True,
+        samesite="Lax",
+        secure=False,
+        max_age=3600
+    )
+    
+    response.set_cookie(
+        key="user_debug",
+        value="debug_user",
+        httponly=False,
+        samesite="Lax",
+        secure=False,
+        max_age=3600
+    )
+    
+    if not user:
+        print("No user found", flush=True)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="No user Found with this email"
+        )
+    
+    print(f"User type after scalars().first(): {type(user)}", flush=True)
+    print(f"User: {user}", flush=True)
+    print(f"Has password attribute: {hasattr(user, 'password')}", flush=True)
+    
+    # 2. Verify password
+    if not pwd_context.verify(login_data.password, user.password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password"
+        )
+       # 3. Create access token
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"email": user.email, "id": str(user.id),"keywords":user.keywords,"role":user.role},
+        expires_delta=access_token_expires
+    )
+    
+    # 4. Set cookie with token
+    response.set_cookie(
+        key="access_token",
+        value=access_token,
+        httponly=False ,  # Allow JavaScript access if needed
+        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        samesite="Lax",  # Use Lax for local development
+        secure=False,    # False for HTTP
+        # domain=None,   # Don't set domain for IP/localhost
+    )
+    
+    # Optional: Set additional cookies
+    response.set_cookie(
+        key="user_id",
+        value=str(user.id),
+        httponly=False,  # Allow JavaScript access if needed
+        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        samesite="Lax",
+        secure=False
+    )
+    
+    response.set_cookie(
+        key="user_email",
+        value=user.email,
+        httponly=False,
+        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        samesite="Lax",
+        secure=False
+    )
+
+    # 5. Successful login
+    return {
+        "message": "Login successful",
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "name": user.name,
+            "designation": user.designation,
+            "keywords": user.keywords
+        }
+    }
 @app.post("/register",response_model=User)
 async def create_user(user_data: User, session: AsyncSession = Depends(get_session)):
     # 1. Check if user already exists
@@ -367,15 +492,30 @@ async def create_user(user_data: User, session: AsyncSession = Depends(get_sessi
     result = await session.exec(statement)
     if result.first():
         raise HTTPException(status_code=400, detail="Email already registered")
-
+    print(f"Creating user with email: {user_data.email}", flush=True)
     # 2. Hash the password before saving
-    user_data.hashed_password = pwd_context.hash(user_data.hashed_password)
+    password =   pwd_context.hash(user_data.password)
+    print(f"Original password length: {len(password)}", flush=True)
+    if len(password.encode('utf-8')) > 72:
+        # Truncate to 72 bytes
+        password_bytes = password.encode('utf-8')[:71]
+        password = password_bytes.decode('utf-8', errors='ignore')
+        print(f"Truncated password length: {(password)}", flush=True)
+    # 3. Create User instance with hashed password
+    db_user = User(
+        email=user_data.email,
+        name=user_data.name,
+        designation=user_data.designation,
+        keywords=user_data.keywords,
+        password=password  # Hash the (possibly truncated) password
+    )
     
-    # 3. Add to DB
-    session.add(user_data)
+    # 4. Add to DB
+    session.add(db_user)
     await session.commit()
-    await session.refresh(user_data)
-    return user_data
+    await session.refresh(db_user)
+    
+    return db_user
 @app.post("/upload", response_model=UploadResponse)
 async def upload(
     files: List[UploadFile] = File(...),
@@ -528,16 +668,95 @@ def get_collections():
 #         return {"status": "success", "collections": [{"name": c.name, "points_count": getattr(c, 'points_count', 0)} for c in collections.collections]}
 #     except Exception as e:
 #         return {"status": "error", "message": str(e)}
+@app.get("/all-users", response_model=List[User])
+async def get_all_users(
+    session: Session = Depends(get_session),
+    admin_user: dict = Depends(require_admin) # Gatekeeper
+):
+    """
+    Only accessible by Admins.
+    Returns a list of all users in the database.
+    """
+    # admin_user contains the JWT payload (id, email, role, etc.)
+    statement = select(User)
+    results = await session.exec(statement)
+    
+    # 2. Now you can call .all() on the result object
+    users = results.scalars().all()
+    return users
+@app.patch("/update/{user_id}", response_model=User)
+async def update_user_status_or_details(
+    user_id: int,
+    payload: dict,  # Renamed from update_data to payload to avoid confusion
+    session: AsyncSession = Depends(get_session),
+    admin_user: dict = Depends(require_admin)
+):
+    db_user = await session.get(User, user_id)
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    # 1. EXTRACT the nested dictionary
+    # This looks for the key 'update_data' inside the received JSON
+    actual_values = payload.get("update_data", {})
+
+    # 2. LOOP through the extracted values
+    for key, value in actual_values.items():
+        if hasattr(db_user, key):
+            setattr(db_user, key, value)
+            print(f"Setting {key} to {value}")
+
+    print(f"Updating user {user_id}. Final state to save: {db_user}", flush=True)
+    
+    session.add(db_user)
+    await session.commit()
+    await session.refresh(db_user)
+    return db_user
+@app.get("/change-status/{user_id}", response_model=User)
+async def update_user_status_or_details(
+    user_id: int,
+    payload: dict,  # Renamed from update_data to payload to avoid confusion
+    session: AsyncSession = Depends(get_session),
+    admin_user: dict = Depends(require_admin)
+):
+    db_user = await session.get(User, user_id)
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    # 1. EXTRACT the nested dictionary
+    # This looks for the key 'update_data' inside the received JSON
+    deleted = payload.get("update_data", {})
+
+    # 2. LOOP through the extracted values
+    for key, value in actual_values.items():
+        if hasattr(db_user, key):
+            setattr(db_user, key, value)
+            print(f"Setting {key} to {value}")
+
+    print(f"Updating user {user_id}. Final state to save: {db_user}", flush=True)
+    
+    session.add(db_user)
+    await session.commit()
+    await session.refresh(db_user)
+    return db_user
 
 @app.get("/gem-bids")
-async def get_gem_bids(  page: int = Query(1, ge=1, description="Page number"),
+async def get_gem_bids(
+    page: int = Query(1, ge=1, description="Page number"),
+    current_user: dict = Depends(get_current_user),  # Authentication happens here   
+    session: AsyncSession = Depends(get_session),
     rows: int = Query(10, ge=1, le=100, description="Records per page")):
     """Capture and return GEM bids"""
     try:
         print(f"🎯 Starting GEM bid capture via API...Pagre {page}", flush=True)
-        
+        print(f"User making request: {current_user}", flush=True)
         # Call your async function
-        result = await get_direct_bids(page)
+        user_email = current_user.get('email')
+    
+        statement = select(User).where(User.email == user_email)
+        result = await session.exec(statement)
+        user = result.scalars().first()
+        print(f"Fetched user from DB: {user.keywords}", flush=True)
+        result = await get_direct_bids(page,keywords=user.keywords)
         
         print(f"✅ Capture completed: {result}", flush=True)
         
@@ -565,6 +784,98 @@ async def get_gem_bids(  page: int = Query(1, ge=1, description="Page number"),
             "message": f"Capture failed: {str(e)}",
             "timestamp": datetime.now().isoformat()
         }
+
+@app.get("/profile")
+async def get_profile(current_user: dict = Depends(get_current_user), session: AsyncSession = Depends(get_session)):
+    """Get current user profile"""
+    print(f"Fetching profile for user: {current_user.get('email')}", flush=True)
+    user_email = current_user.get('email')
+    statement = select(User).where(User.email == user_email)
+    result = await session.exec(statement)
+    user = result.scalars().first()
+    print(f"Profile query result: {user}", flush=True)
+    return {
+        "status": "success",
+        "user": user
+    }
+# Update only basic info
+@app.patch("/profile")
+async def update_basic_info(
+    name: Optional[str] = Body(None),
+    designation: Optional[str] = Body(None),
+    keywords: Optional[List[str]] = Body(None),
+    current_user: dict = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session)
+):
+    """Update basic user information"""
+    user_email = current_user.get('email')
+    
+    statement = select(User).where(User.email == user_email)
+    result = await session.exec(statement)
+    user = result.scalars().first()
+    
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    if name is not None:
+        user.name = name
+    if designation is not None:
+        user.designation = designation
+    if keywords is not None:
+        user.keywords = keywords
+    
+    # user.updated_at = datetime.utcnow()
+    await session.commit()
+    await session.refresh(user)
+    
+    return {
+        "status": "success",
+        "message": "Basic info updated",
+        "user": {
+            "id": user.id,
+            "email": user.email,
+            "name": user.name,
+            "designation": user.designation,
+            "keywords": user.keywords
+        }
+    }
+
+# Change password only
+@app.post("/profile/change-password")
+async def change_password(
+    current_password: str = Body(...),
+    new_password: str = Body(...),
+    current_user: dict = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session)
+):
+    """Change user password"""
+    user_email = current_user.get('email')
+    
+    statement = select(User).where(User.email == user_email)
+    result = await session.exec(statement)
+    user = result.scalars().first()
+    
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Verify current password
+    if not pwd_context.verify(current_password, user.password):
+        raise HTTPException(status_code=400, detail="Current password is incorrect")
+    
+    # Validate new password
+    if len(new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    
+    # Update password
+    user.password = pwd_context.hash(new_password)
+    user.updated_at = datetime.utcnow()
+    
+    await session.commit()
+    
+    return {
+        "status": "success",
+        "message": "Password updated successfully"
+    }
 @app.get("/collection/{collection_name}")
 def get_collection_info(collection_name: str):
     """Get info about a specific collection"""
