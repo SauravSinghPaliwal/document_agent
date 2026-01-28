@@ -3,7 +3,7 @@ llama-parse>=0.5.0
 fastapi
 uvicorn
 python-multipart
-qdrant-client==1.9.0
+pymilvus
 langchain-nvidia-ai-endpoints
 pydantic
 pyyaml

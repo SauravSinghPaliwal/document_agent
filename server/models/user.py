@@ -19,6 +19,6 @@ class User(SQLModel, table=True):
     password: str = Field(nullable=False)
     role: str = Field(default="user", nullable=False)
     is_deleted: bool = Field(default=False, nullable=False)
-
+    active: bool = Field(default=True, nullable=False)
     class Config:
         arbitrary_types_allowed = True

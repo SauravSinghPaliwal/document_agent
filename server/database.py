@@ -1,4 +1,8 @@
+import sys
 import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from middleware import get_current_user, require_admin, log_request
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -23,5 +27,5 @@ async def get_session() -> AsyncSession:
 async def init_db():
     async with engine.begin() as conn:
         # Import models here to ensure they are registered with SQLModel.metadata
-        from .models.user import User 
+        from models.user import User 
         await conn.run_sync(SQLModel.metadata.create_all)

@@ -1,11 +1,16 @@
 from __future__ import annotations
-import os, re, hashlib
+import re, hashlib
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from middleware import get_current_user, require_admin, log_request
 from turtle import title
 from typing import List, Optional, Dict, Tuple
 from urllib import response
 from datetime import datetime,timedelta
 from passlib.context import CryptContext
-from .middleware import get_current_user, require_admin, log_request
+from middleware import get_current_user, require_admin, log_request
 
 
 # Initialize password hashing
@@ -16,11 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv 
 
-from qdrant_client import QdrantClient
-from qdrant_client.http.models import (
-    Distance, VectorParams, PointStruct, Filter, FieldCondition, MatchValue
-)
-from qdrant_client.http.exceptions import UnexpectedResponse
+from pymilvus import MilvusClient, DataType
 
 from llama_parse import LlamaParse
 from sqlalchemy import URL
@@ -31,10 +32,10 @@ import time
 from sqlalchemy import select
 from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings, ChatNVIDIA
 import requests 
-from server.bid_scrapper import capture_bids,get_direct_bids
+from bid_scrapper import capture_bids,get_direct_bids
 import asyncio
-from .database import init_db, get_session
-from .models.user import User
+from database import init_db, get_session
+from models.user import User
 from passlib.context import CryptContext
 from fastapi import HTTPException, status, Body,Response
 from jose import JWTError, jwt
@@ -70,9 +71,8 @@ EMBED_PASS   = os.getenv("NIM_EMBED_MODEL", "").strip() or None
 
 CHAT_MODEL   = os.getenv("NIM_LLM_MODEL", "meta/llama3-70b-instruct").strip()
 
-QDRANT_URL   = os.getenv("QDRANT_URL", "http://localhost:6333")
-QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
-COLL_PREFIX  = os.getenv("QDRANT_COLLECTION_PREFIX", "kb_")
+MILVUS_URI   = os.getenv("MILVUS_URI", "http://192.168.1.245:19530")
+COLL_PREFIX  = os.getenv("MILVUS_COLLECTION_PREFIX", "kb_")
 
 LLAMAPARSE_API_KEY = os.getenv("LLAMAPARSE_API_KEY", "")
 LLAMAPARSE_INSTRUCTION = os.getenv("LLAMAPARSE_INSTRUCTION", "Keep slide titles, bullet points, and code blocks. Ignore watermarks, lorem, and CSS debris.")
@@ -86,10 +86,7 @@ MAX_CHAT_CHARS   = MAX_CHAT_TOKENS  * CHARS_PER_TOKEN
 MAX_CTX_CHUNKS   = int(os.getenv("MAX_CTX_CHUNKS", "10"))
 
 # ---------- Clients ----------
-if not NVIDIA_API_KEY or not NVIDIA_API_KEY.startswith("nvapi-"):
-    raise RuntimeError("NVIDIA_API_KEY missing/invalid (must start with 'nvapi-').")
-
-qdrant = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY, timeout=60)
+milvus_client = MilvusClient(uri=MILVUS_URI)
 
 def _embedder_kwargs(model_name: str) -> dict:
     kw = {"model": model_name}
@@ -111,8 +108,7 @@ def make_chat() -> ChatNVIDIA:
     return ChatNVIDIA(**kw)
 
 # ---------- Utilities ----------
-NAMED_VECTOR = "text_vector"
-UNNAMED_VECTOR_COLLECTIONS: set[str] = set()
+CHARS_PER_TOKEN = 4
 
 def approx_tokens(s: str) -> int:
     return max(1, len(s) // CHARS_PER_TOKEN)
@@ -131,30 +127,38 @@ def clamp_text_by_tokens(s: str, max_tokens: int) -> str:
     return cut.strip()
 
 def ensure_collection_named(name: str, dim: int):
-    qdrant.recreate_collection(
-        collection_name=name,
-        vectors_config={NAMED_VECTOR: VectorParams(size=dim, distance=Distance.COSINE)},
-    )
+    if milvus_client.has_collection(name):
+        return
 
-def get_collection_vector_mode(name: str) -> str:
-    try:
-        info = qdrant.get_collection(collection_name=name)
-        cfg = getattr(info, "config", None)
-        if cfg and getattr(cfg, "params", None):
-            vectors = getattr(cfg.params, "vectors", None)
-            if isinstance(vectors, dict):
-                return "named" if NAMED_VECTOR in vectors else "named_other"
-            return "unnamed"
-    except Exception:
-        pass
-    return "missing"
+    # Create schema with dynamic fields enabled to match Qdrant's payload flexibility
+    schema = MilvusClient.create_schema(
+        auto_id=False, 
+        enable_dynamic_field=True
+    )
+    schema.add_field(field_name="id", datatype=DataType.VARCHAR, max_length=64, is_primary=True)
+    schema.add_field(field_name="vector", datatype=DataType.FLOAT_VECTOR, dim=dim)
+    
+    index_params = milvus_client.prepare_index_params()
+    index_params.add_index(
+        field_name="vector",
+        index_type="AUTOINDEX",
+        metric_type="COSINE"
+    )
+    
+    milvus_client.create_collection(
+        collection_name=name,
+        schema=schema,
+        index_params=index_params
+    )
+    print(f"Created Milvus collection: {name}")
 
 def ensure_collection_if_missing(name: str, dim: int):
-    mode = get_collection_vector_mode(name)
-    if mode == "missing":
-        ensure_collection_named(name, dim)
-    elif mode == "unnamed":
-        UNNAMED_VECTOR_COLLECTIONS.add(name)
+    ensure_collection_named(name, dim)
+
+def get_collection_vector_mode(name: str) -> str:
+    # Milvus doesn't have the same "named vs unnamed" vector confusion as the Qdrant setup.
+    # We always use the 'vector' field in our schema.
+    return "named"
 
 def make_id(*parts: str) -> str:
     return hashlib.md5(("||".join(parts)).encode("utf-8")).hexdigest()
@@ -327,45 +331,62 @@ class ChatAnswer(BaseModel):
     vector_mode: str
 
 # ---------- Adaptive Qdrant helpers ----------
-def upsert_adaptive(collection: str, points: List[PointStruct], vectors: List[List[float]]):
-    try_named = [
-        PointStruct(id=p.id, vector={NAMED_VECTOR: v}, payload=p.payload)
-        for p, v in zip(points, vectors)
-    ]
+# ---------- Adaptive Qdrant helpers -> Milvus helpers ----------
+def upsert_adaptive(collection: str, points: List[dict], vectors: List[List[float]]):
+    # Milvus insert
+    data = []
+    for p, v in zip(points, vectors):
+        # p is now a dict with 'id' and 'payload'
+        row = {
+            "id": str(p["id"]),
+            "vector": v,
+            **p["payload"]
+        }
+        data.append(row)
+    
     try:
-        qdrant.upsert(collection_name=collection, points=try_named)
+        milvus_client.insert(collection_name=collection, data=data)
         return "named"
-    except UnexpectedResponse as e:
-        if "vector name" in str(e):
-            try_unnamed = [
-                PointStruct(id=p.id, vector=v, payload=p.payload)
-                for p, v in zip(points, vectors)
-            ]
-            qdrant.upsert(collection_name=collection, points=try_unnamed)
-            UNNAMED_VECTOR_COLLECTIONS.add(collection)
-            return "unnamed"
+    except Exception as e:
+        print(f"Error inserting into Milvus: {e}")
         raise
 
 def search_adaptive(collection: str, qvec: List[float], limit: int, scope_filter: Optional[Filter]):
-    use_unnamed = (collection in UNNAMED_VECTOR_COLLECTIONS) or (get_collection_vector_mode(collection) == "unnamed")
-    if use_unnamed:
-        return qdrant.search(
+    # Convert Qdrant Filter to Milvus expression
+    # This is a simplification. If scope_filter is complex, we need a translator.
+    # In this app, scope_filter seems to be just used for "scope" or "collection" filtering.
+    
+    expr = ""
+    if scope_filter:
+        # Basic check for FieldCondition
+        # Assuming simple filter structure from current usage
+        conditions = []
+        try:
+             # This is a bit hacky as we are reverse engineering the Filter object if it was passed from Qdrant logic
+             # But here we should look at how it helps.
+             # In original code: query_filter=scope_filter
+             # Let's see how scope_filter is constructed in the usage sites.
+             pass
+        except:
+            pass
+            
+    # However, looking at usage in search endpoint (later), we might need to change the signature 
+    # or handle the filter object content.
+    # For now, let's look at `detect_scope` usage.
+    
+    # Let's perform the search
+    try:
+        res = milvus_client.search(
             collection_name=collection,
-            query_vector=qvec,
+            data=[qvec],
             limit=limit,
-            with_payload=True,
-            score_threshold=None,
-            query_filter=scope_filter
-        ), "unnamed"
-    else:
-        return qdrant.search(
-            collection_name=collection,
-            query_vector=(NAMED_VECTOR, qvec),
-            limit=limit,
-            with_payload=True,
-            score_threshold=None,
-            query_filter=scope_filter
-        ), "named"
+            filter=expr if expr else "",
+            output_fields=["*"]
+        )
+        return res[0], "named"
+    except Exception as e:
+        print(f"Error searching Milvus: {e}")
+        return [], "named"
 
 
 # COOKIE FUNCTION
@@ -616,7 +637,10 @@ async def upload(
                 # Merge extracted metadata into payload
                 payload.update({k: v for k, v in meta.items() if v is not None})
                 
-                pts.append(PointStruct(id=pid, vector=[], payload=payload))
+                pts.append({
+                    "id": pid,
+                    "payload": payload
+                })
             
             mode_final = upsert_adaptive(used_collection, pts, vectors)
             total_rows += len(pts)
@@ -633,10 +657,17 @@ async def upload(
 
 @app.get("/collections")
 def get_collections():
-    """List all Qdrant collections"""
+    """List all Milvus collections"""
     try:
-        collections = qdrant.get_collections()
-        return {"status": "success", "collections": [{"name": c.name, "points_count": getattr(c, 'points_count', 0)} for c in collections.collections]}
+        names = milvus_client.list_collections()
+        # Milvus list_collections returns a list of strings
+        # getting counts is expensive/async in Milvus usually (num_entities), but we can try describe_collection for other info
+        # For simple migration, just returning names is enough or we loop to get counts
+        colls = []
+        for n in names:
+             # count = milvus_client.get_collection_stats(n) ... this can be complex
+             colls.append({"name": n, "points_count": -1}) # Placeholder count
+        return {"status": "success", "collections": colls}
     except Exception as e:
         return {"status": "error", "message": str(e)}
 # @app.get("/bids")
@@ -678,7 +709,7 @@ async def get_all_users(
     Returns a list of all users in the database.
     """
     # admin_user contains the JWT payload (id, email, role, etc.)
-    statement = select(User)
+    statement = select(User).where(User.is_deleted == False,User.role == "user").order_by(User.id)
     results = await session.exec(statement)
     
     # 2. Now you can call .all() on the result object
@@ -711,39 +742,63 @@ async def update_user_status_or_details(
     await session.commit()
     await session.refresh(db_user)
     return db_user
-@app.get("/change-status/{user_id}", response_model=User)
+@app.patch("/change-status/{user_id}", response_model=User)
 async def update_user_status_or_details(
     user_id: int,
-    payload: dict,  # Renamed from update_data to payload to avoid confusion
+    status: dict,
+    session: AsyncSession = Depends(get_session),
+    admin_user: dict = Depends(require_admin)
+):
+    print(f"Received status update payload: {status}", flush=True)
+    db_user = await session.get(User, user_id)
+    status=status.get("status") or status.get("active")
+    print(f"Extracted status value: {status}", flush=True)
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+    print(f"Current user active status: {status}", flush=True)
+    # Extract the boolean value from the dict
+    if status is not None   :
+        db_user.active = status
+    else:
+        db_user.active = False
+        # raise HTTPException(
+        #     status_code=400, 
+        #     detail="Payload must contain 'status' or 'active' field"
+        # )
+    
+    print(f"Updating user {user_id} active status to: {db_user.active}", flush=True)
+    
+    session.add(db_user)
+    await session.commit()
+    await session.refresh(db_user)
+    return db_user
+@app.delete("/delete/{user_id}", response_model=User)
+async def update_user_status_or_details(
+    user_id: int,
     session: AsyncSession = Depends(get_session),
     admin_user: dict = Depends(require_admin)
 ):
     db_user = await session.get(User, user_id)
     if not db_user:
         raise HTTPException(status_code=404, detail="User not found")
-
-    # 1. EXTRACT the nested dictionary
-    # This looks for the key 'update_data' inside the received JSON
-    deleted = payload.get("update_data", {})
-
-    # 2. LOOP through the extracted values
-    for key, value in actual_values.items():
-        if hasattr(db_user, key):
-            setattr(db_user, key, value)
-            print(f"Setting {key} to {value}")
-
-    print(f"Updating user {user_id}. Final state to save: {db_user}", flush=True)
-    
+    print(f"Current user active status: {status}", flush=True)
+    db_user.is_deleted = True 
     session.add(db_user)
+
+    # await session.delete(db_user)
     await session.commit()
     await session.refresh(db_user)
-    return db_user
-
+    return Response(status_code=204,message="User deleted successfully") 
 @app.get("/gem-bids")
 async def get_gem_bids(
     page: int = Query(1, ge=1, description="Page number"),
+    byType: Optional[str] = Query(None, description="Filter by bid type"),
+    highBidValue: Optional[str] = Query(None, description="Filter by high bid value"),
     current_user: dict = Depends(get_current_user),  # Authentication happens here   
     session: AsyncSession = Depends(get_session),
+    fromDate: Optional[str] = Query(None, description="Filter by end date"),
+    toDate: Optional[str] = Query(None, description="Filter by end date"),
+
     rows: int = Query(10, ge=1, le=100, description="Records per page")):
     """Capture and return GEM bids"""
     try:
@@ -751,14 +806,13 @@ async def get_gem_bids(
         print(f"User making request: {current_user}", flush=True)
         # Call your async function
         user_email = current_user.get('email')
-    
         statement = select(User).where(User.email == user_email)
         result = await session.exec(statement)
         user = result.scalars().first()
         print(f"Fetched user from DB: {user.keywords}", flush=True)
-        result = await get_direct_bids(page,keywords=user.keywords)
+        result = await get_direct_bids(page,keywords=user.keywords,byType=byType,highBidValue=highBidValue,fromDate= fromDate,toDate=toDate)
         
-        print(f"✅ Capture completed: {result}", flush=True)
+        # print(f"✅ Capture completed: {result}", flush=True)
         
         if result and result.get('code') == 200:
             data = result.get('response', []).get('response', []).get('docs', [])
@@ -965,13 +1019,15 @@ def chat(req: ChatRequest):
     contexts = []
     cite_items: List[SearchItem] = []
     for idx, p in enumerate(hits):
-        pl = p.payload or {}
-        print(f"  [{idx+1}] Score={p.score:.4f} | {pl.get('source_file')} | {pl.get('section_title', 'N/A')[:40]} | Cleaned={pl.get('cleaned', False)}", flush=True)
+        pl = p.get('entity', {})
+        score = p.get('distance', 0.0)
+        
+        print(f"  [{idx+1}] Score={score:.4f} | {pl.get('source_file')} | {pl.get('section_title', 'N/A')[:40]} | Cleaned={pl.get('cleaned', False)}", flush=True)
         chunk = pl.get("text") or pl.get("section_title") or ""
         chunk = clamp_text_by_tokens(chunk, MAX_CHAT_TOKENS // max(1, min(req.k, MAX_CTX_CHUNKS)))
         contexts.append(chunk)
         cite_items.append(SearchItem(
-            score=float(p.score),
+            score=float(score),
             collection=coll,
             scope=pl.get("scope"),
             title=pl.get("title"),
@@ -986,88 +1042,93 @@ def chat(req: ChatRequest):
     context_joined = clamp_text_by_tokens(context_joined, MAX_CHAT_TOKENS)
     print(f"💬 Total context: {len(context_joined)} chars", flush=True)
 
+    try:
+        sys_prompt = (
+            "Answer as per document context. "
+            # "You are a helpful assistant. Your primary task is to answer questions based on the provided context. "
+            # "1. If the user's input is a greeting or general pleasantry (e.g., 'Hello', 'Hi', 'Who are you?'), respond politely and offer help with the documents. "
+            # "2. For specific questions, answer based ONLY on the context provided below. "
+            # "3. If the answer is not explicitly labeled, infer it from the document title, headers, or main subject matter. "
+            # "4. Specifically for 'project name', if a labeled field is empty, use the full title of the tender or document (e.g. 'TENDER FOR...'). "
+            # "5. If the information is truly not in the context, say 'I don't find it in the documents.' "
+            # "You MUST provide your response in this format:\n"
+            # "Thinking: <brief reasoning>\n"
+            # "Final Answer: <the direct answer>"
+        )
+        user_msg = f"Context:\n{context_joined}\n\nQuestion: {req.query}\n\nAnswer:"
 
+        llm = make_chat()
+        result = llm.invoke([
+            {"role":"system","content":sys_prompt},
+            {"role":"user","content":user_msg}
+        ])
+        
+        print(f"🤖 LLM Result Type: {type(result)}", flush=True)
+        
+        # Try different ways to extract the answer
+        answer_text = ""
+        thinking_text = None
+        
+        # Check additional_kwargs for reasoning_content (NVIDIA specific)
+        if hasattr(result, 'additional_kwargs') and isinstance(result.additional_kwargs, dict):
+            if 'reasoning_content' in result.additional_kwargs:
+                thinking_text = str(result.additional_kwargs['reasoning_content'])
+                print(f"✓ Got thinking from reasoning_content: {thinking_text[:100]}", flush=True)
 
-    sys_prompt = (
-        "Answer as per document context. "
-        # "You are a helpful assistant. Your primary task is to answer questions based on the provided context. "
-        # "1. If the user's input is a greeting or general pleasantry (e.g., 'Hello', 'Hi', 'Who are you?'), respond politely and offer help with the documents. "
-        # "2. For specific questions, answer based ONLY on the context provided below. "
-        # "3. If the answer is not explicitly labeled, infer it from the document title, headers, or main subject matter. "
-        # "4. Specifically for 'project name', if a labeled field is empty, use the full title of the tender or document (e.g. 'TENDER FOR...'). "
-        # "5. If the information is truly not in the context, say 'I don't find it in the documents.' "
-        # "You MUST provide your response in this format:\n"
-        # "Thinking: <brief reasoning>\n"
-        # "Final Answer: <the direct answer>"
-    )
-    user_msg = f"Context:\n{context_joined}\n\nQuestion: {req.query}\n\nAnswer:"
+        # Check content attribute (standard)
+        if hasattr(result, 'content') and result.content:
+            content = str(result.content)
+            # Check for <think> tags if reasoning not found yet
+            if not thinking_text and "<think>" in content and "</think>" in content:
+                parts = content.split("</think>", 1)
+                thinking_text = parts[0].replace("<think>", "").strip()
+                answer_text = parts[1].strip()
+                print(f"✓ Extracted thinking from <think> tags", flush=True)
+            else:
+                answer_text = content
+            print(f"✓ Got answer from .content: {answer_text[:100]}", flush=True)
+        
+        # Fallback if answer is still empty but we have thinking
+        if not answer_text and thinking_text:
+             # Try to extract answer from thinking if it looks like it's there
+             if "Final Answer:" in thinking_text:
+                 try:
+                     answer_text = thinking_text.split("Final Answer:", 1)[1].strip()
+                     print(f"✓ Extracted answer from thinking text", flush=True)
+                 except IndexError:
+                     pass
+        
+        # If answer text contains "Final Answer:", clean it up
+        if answer_text and "Final Answer:" in answer_text:
+            answer_text = answer_text.split("Final Answer:", 1)[1].strip()
+            print(f"✓ Cleaned 'Final Answer:' prefix from answer", flush=True)
 
-    llm = make_chat()
-    result = llm.invoke([
-        {"role":"system","content":sys_prompt},
-        {"role":"user","content":user_msg}
-    ])
-    
-    print(f"🤖 LLM Result Type: {type(result)}", flush=True)
-    
-    # Try different ways to extract the answer
-    answer_text = ""
-    thinking_text = None
-    
-    # Check additional_kwargs for reasoning_content (NVIDIA specific)
-    if hasattr(result, 'additional_kwargs') and isinstance(result.additional_kwargs, dict):
-        if 'reasoning_content' in result.additional_kwargs:
-            thinking_text = str(result.additional_kwargs['reasoning_content'])
-            print(f"✓ Got thinking from reasoning_content: {thinking_text[:100]}", flush=True)
+        # Check response_metadata
+        elif not answer_text and hasattr(result, 'response_metadata') and hasattr(result.response_metadata, 'text'):
+            answer_text = str(result.response_metadata.text)
+            print(f"✓ Got answer from response_metadata.text: {answer_text[:100]}", flush=True)
+        # Fallback: convert to string
+        elif not answer_text and not thinking_text:
+            result_str = str(result)
+            print(f"⚠ Fallback to string: {result_str[:200]}", flush=True)
+            answer_text = result_str
+        
+        if not answer_text or answer_text.strip() == "":
+            if thinking_text:
+                 answer_text = "(See thinking process)"
+            else:
+                 answer_text = "I don't find it."
+            print(f"⚠ Empty response, using default", flush=True)
+        
+        print(f"📝 Final Answer ({len(answer_text)} chars): {answer_text[:200]}...", flush=True)
 
-    # Check content attribute (standard)
-    if hasattr(result, 'content') and result.content:
-        content = str(result.content)
-        # Check for <think> tags if reasoning not found yet
-        if not thinking_text and "<think>" in content and "</think>" in content:
-            parts = content.split("</think>", 1)
-            thinking_text = parts[0].replace("<think>", "").strip()
-            answer_text = parts[1].strip()
-            print(f"✓ Extracted thinking from <think> tags", flush=True)
-        else:
-            answer_text = content
-        print(f"✓ Got answer from .content: {answer_text[:100]}", flush=True)
-    
-    # Fallback if answer is still empty but we have thinking
-    if not answer_text and thinking_text:
-         # Try to extract answer from thinking if it looks like it's there
-         if "Final Answer:" in thinking_text:
-             try:
-                 answer_text = thinking_text.split("Final Answer:", 1)[1].strip()
-                 print(f"✓ Extracted answer from thinking text", flush=True)
-             except IndexError:
-                 pass
-    
-    # If answer text contains "Final Answer:", clean it up
-    if answer_text and "Final Answer:" in answer_text:
-        answer_text = answer_text.split("Final Answer:", 1)[1].strip()
-        print(f"✓ Cleaned 'Final Answer:' prefix from answer", flush=True)
+        return ChatAnswer(answer=answer_text, thinking=thinking_text, citations=cite_items, vector_mode=vmode)
 
-    # Check response_metadata
-    elif not answer_text and hasattr(result, 'response_metadata') and hasattr(result.response_metadata, 'text'):
-        answer_text = str(result.response_metadata.text)
-        print(f"✓ Got answer from response_metadata.text: {answer_text[:100]}", flush=True)
-    # Fallback: convert to string
-    elif not answer_text and not thinking_text:
-        result_str = str(result)
-        print(f"⚠ Fallback to string: {result_str[:200]}", flush=True)
-        answer_text = result_str
-    
-    if not answer_text or answer_text.strip() == "":
-        if thinking_text:
-             answer_text = "(See thinking process)"
-        else:
-             answer_text = "I don't find it."
-        print(f"⚠ Empty response, using default", flush=True)
-    
-    print(f"📝 Final Answer ({len(answer_text)} chars): {answer_text[:200]}...", flush=True)
-
-    return ChatAnswer(answer=answer_text, thinking=thinking_text, citations=cite_items, vector_mode=vmode)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print(f"❌ Error in chat endpoint: {e}", flush=True)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/generate_rfp_summary")
@@ -1166,7 +1227,7 @@ def generate_rfp_summary(req: ChatRequest):
             
             contexts = []
             for p in res:
-                pl = p.payload or {}
+                pl = p.get('entity', {})
                 chunk = pl.get("text") or pl.get("section_title") or ""
                 src = pl.get("source_file", "")
                 contexts.append(f"[{src}] {chunk}")

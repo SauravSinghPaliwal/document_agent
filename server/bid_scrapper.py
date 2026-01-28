@@ -705,7 +705,18 @@ import requests
 from bs4 import BeautifulSoup
 import json
 import re
-async def get_direct_bids(page=1,keywords=[]):
+async def get_direct_bids(page=1,keywords=[],bidType="ongoing_bids",byType="all",highBidValue="",fromDate="",toDate="",sort="Bid-End-Date-Oldest"):
+    filter={
+        "bidStatusType": bidType,
+        "byType": byType,
+        "searchType": "fullText",
+        "highBidValue": highBidValue,
+        "byEndDate": {
+            "from": fromDate,
+            "to": toDate
+        },
+        "sort": sort
+    }
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -721,7 +732,7 @@ async def get_direct_bids(page=1,keywords=[]):
     })
 
     # Step 1: Get initial page to set cookies
-    print(f"Step 1: Getting initial page...{" ".join(keywords)}")
+    # print(f"Step 1: Getting initial page...{" ".join(keywords)}")
     response = session.get("https://bidplus.gem.gov.in/bids", timeout=10)
 
     # Step 2: Try multiple methods to extract CSRF token
@@ -775,8 +786,8 @@ async def get_direct_bids(page=1,keywords=[]):
         csrf_token = session.cookies.get('csrf_gem_cookie', '')
         print(f"Using fallback CSRF: {csrf_token}")
 
-    print(f"Cookies: {session.cookies.get_dict()}")
-
+    # print(f"Cookies: {session.cookies.get_dict()}")
+    print(f"filter: {filter}   ")
     # Step 3: Make the POST request
     url = "https://bidplus.gem.gov.in/all-bids-data"
     payload_data = {
@@ -786,16 +797,17 @@ async def get_direct_bids(page=1,keywords=[]):
                 "searchBid": " ".join(keywords),
                 "searchType": "fullText"
             },
-            "filter": {
-                "bidStatusType": "ongoing_bids",
-                "byType": "all",
-                "highBidValue": "",
-                "byEndDate": {
-                    "from": "",
-                    "to": ""
-                },
-                "sort": "Bid-End-Date-Oldest"
-            }
+            "filter": filter
+            # "filter": {
+            #     "bidStatusType": "ongoing_bids",
+            #     "byType": "all",
+            #     "highBidValue": "",
+            #     "byEndDate": {
+            #         "from": "",
+            #         "to": ""
+            #     },
+            #     "sort": "Bid-End-Date-Oldest"
+            # }
         }),
         "csrf_bd_gem_nk": csrf_token  # Use the correct field name from your original request
     }
@@ -813,13 +825,13 @@ async def get_direct_bids(page=1,keywords=[]):
         "Sec-Fetch-Site": "same-origin",
     }
 
-    print(f"\nStep 2: Making POST request with CSRF: {csrf_token}")
+    # print(f"\nStep 2: Making POST request with CSRF: {csrf_token}")
 
     try:
         response = session.post(url, data=payload_data, headers=headers)
         
-        print(f"Status Code: {response.status_code}")
-        print(f"Response Headers: {dict(response.headers)}")
+        # print(f"Status Code: {response.status_code}")
+        # print(f"Response Headers: {dict(response.headers)}")
         
         if response.status_code == 200:
             # print(f"Success! Response: {response.text[:500]}...")
